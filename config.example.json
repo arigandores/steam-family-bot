@@ -1,0 +1,14 @@
+{
+  "steam": {
+    "include_free": false
+  },
+  "telegram": {
+    "bot_token": "ТОКЕН_ОТ_BOTFATHER",
+    "chat_id": "@your_channel_or_-100xxxxxxxxxx",
+    "send_images": true,
+    "disable_notification": false
+  },
+  "member_names": {
+    "76561190000000000": "Имя участника (необязательно)"
+  }
+}

@@ -1,0 +1,11 @@
+# Секреты и локальные данные — никогда не коммитить
+secrets.json
+config.json
+state.json
+bot.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
