@@ -21,6 +21,10 @@ class SteamAuthError(RuntimeError):
     """access_token недействителен или истёк."""
 
 
+class TransientAuthError(RuntimeError):
+    """Временный сбой (сеть/429/5xx) — перелогин НЕ нужен, поможет повтор."""
+
+
 @dataclass
 class SharedApp:
     appid: int
@@ -42,14 +46,22 @@ class SteamFamilyClient:
     def _get(self, method: str, params: dict) -> dict:
         url = f"{API_BASE}/{method}/v1/"
         params = {"access_token": self.access_token, **params}
-        resp = self.session.get(url, params=params, timeout=self.timeout)
+        try:
+            resp = self.session.get(url, params=params, timeout=self.timeout)
+        except requests.RequestException as e:
+            raise TransientAuthError(f"Сеть недоступна ({method}): {e}") from e
         if resp.status_code in (401, 403):
             raise SteamAuthError(
-                f"Steam вернул {resp.status_code}: access_token истёк или неверен. "
-                "Обнови его в config.json (см. README)."
+                f"Steam вернул {resp.status_code} на {method}: access_token "
+                "истёк или отозван."
             )
+        if resp.status_code == 429 or resp.status_code >= 500:
+            raise TransientAuthError(f"Steam вернул {resp.status_code} на {method}.")
         resp.raise_for_status()
-        return resp.json().get("response", {})
+        try:
+            return resp.json().get("response", {})
+        except ValueError as e:
+            raise TransientAuthError(f"Steam вернул не-JSON на {method}.") from e
 
     def resolve_family_groupid(self, steamid: str) -> str:
         """Определяет family_groupid пользователя по его SteamID64."""

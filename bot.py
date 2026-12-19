@@ -20,11 +20,16 @@ from pathlib import Path
 
 from steam_auth import (
     TokenManager,
-    TransientAuthError,
     can_prompt,
     perform_interactive_login,
 )
-from steam_family import SharedApp, SteamAuthError, SteamFamilyClient
+from steam_family import (
+    SharedApp,
+    SteamAuthError,
+    SteamFamilyClient,
+    TransientAuthError,
+)
+from storage import read_json_tolerant, write_json_atomic
 from telegram_client import TelegramClient
 
 ROOT = Path(__file__).resolve().parent
@@ -55,10 +60,14 @@ def load_json(path: Path, default: dict | None = None) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def load_state() -> dict:
+    # Битый state.json не роняет бота: он откладывается, и создаётся новый
+    # baseline без постов (это безопасно — в канал ничего лишнего не уйдёт).
+    return read_json_tolerant(STATE_PATH) or {}
+
+
 def save_state(state: dict) -> None:
-    STATE_PATH.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    write_json_atomic(STATE_PATH, state)
 
 
 def member_name(client: SteamFamilyClient, names_map: dict, steamid: str) -> str:
@@ -132,9 +141,37 @@ def maybe_alert_auth(tg_cfg: dict, state: dict, manual: bool) -> None:
         TelegramClient(tg_cfg["bot_token"], tg_cfg["chat_id"]).send_message(text)
         log.info("В Telegram отправлено уведомление о протухшем токене.")
     except Exception as e:  # noqa: BLE001 — алерт не должен ронять бота
+        # Флаг НЕ ставим: следующий запуск попробует отправить ещё раз
         log.warning("Не удалось отправить Telegram-уведомление: %s", e)
+        return
     state["auth_alert_sent"] = True
     save_state(state)
+
+
+def alert_crash(err: BaseException) -> None:
+    """Сообщает в Telegram о необработанной ошибке — один раз до починки.
+
+    Без этого бот под Планировщиком (скрытое окно) мог «молча» падать неделями:
+    трейсбек уходил в невидимую консоль, а в bot.log не попадало ничего.
+    Сам никогда не бросает исключений.
+    """
+    try:
+        state = load_state()
+        if state.get("error_alert_sent"):
+            return
+        tg_cfg = load_json(CONFIG_PATH)["telegram"]
+        text = (
+            "❌ <b>Steam Family бот упал</b>\n\n"
+            f"<code>{html.escape(type(err).__name__)}: "
+            f"{html.escape(str(err))[:500]}</code>\n\n"
+            "Подробности — в <code>bot.log</code> рядом с ботом."
+        )
+        TelegramClient(tg_cfg["bot_token"], tg_cfg["chat_id"]).send_message(text)
+        state["error_alert_sent"] = True
+        save_state(state)
+        log.info("В Telegram отправлено уведомление о падении.")
+    except Exception as e:  # noqa: BLE001
+        log.warning("Не удалось отправить уведомление о падении: %s", e)
 
 
 def main() -> int:
@@ -148,7 +185,7 @@ def main() -> int:
     names_map = cfg.get("member_names", {})
 
     # state грузим заранее — нужен флаг анти-спама для Telegram-алерта
-    state = load_json(STATE_PATH, {})
+    state = load_state()
     is_scheduled = scheduled_mode()
     # логин можно спрашивать только при ручном запуске И при наличии консоли
     allow_login = (not is_scheduled) and can_prompt()
@@ -254,9 +291,10 @@ def main() -> int:
         maybe_alert_auth(tg_cfg, state, manual=allow_login)
         return 3
 
-    # Steam принял токен (данные получены) — снимаем флаг тревоги, если был
-    if state.get("auth_alert_sent"):
+    # Steam принял токен (данные получены) — снимаем флаги тревоги, если были
+    if state.get("auth_alert_sent") or state.get("error_alert_sent"):
         state["auth_alert_sent"] = False
+        state["error_alert_sent"] = False
         save_state(state)
 
     # Семья сменилась (перелогин в другой аккаунт/группу) — старый baseline
@@ -311,13 +349,21 @@ def main() -> int:
         ) or "—"
         caption = format_caption(app, owners)
         try:
+            sent = False
             if send_images:
                 img = (
                     "https://cdn.cloudflare.steamstatic.com/steam/apps/"
                     f"{app.appid}/header.jpg"
                 )
-                tg.send_photo(img, caption, disable_notification=silent)
-            else:
+                try:
+                    tg.send_photo(img, caption, disable_notification=silent)
+                    sent = True
+                except Exception as e:  # noqa: BLE001
+                    # У новых/бета/PTS-приложений обложки часто ещё нет
+                    # ("failed to get HTTP URL content") — шлём текстом.
+                    log.warning("Обложка для %s (%s) недоступна, шлю текстом: %s",
+                                app.name, app.appid, e)
+            if not sent:
                 tg.send_message(caption, disable_notification=silent)
             posted += 1
         except Exception as e:  # noqa: BLE001 — не теряем прогресс из-за одной игры
@@ -339,5 +385,18 @@ def main() -> int:
     return 0
 
 
+def run() -> int:
+    """Точка входа: любая необработанная ошибка попадает в bot.log и Telegram."""
+    try:
+        return main()
+    except KeyboardInterrupt:
+        log.warning("Прервано пользователем.")
+        return 130
+    except Exception as e:  # noqa: BLE001
+        log.exception("Бот упал с необработанной ошибкой: %s", e)
+        alert_crash(e)
+        return 1
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run())

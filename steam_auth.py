@@ -22,7 +22,8 @@ from typing import Optional
 import requests
 import rsa
 
-from steam_family import SteamAuthError
+from steam_family import SteamAuthError, TransientAuthError
+from storage import read_json_tolerant, write_json_atomic
 
 log = logging.getLogger("auth")
 
@@ -65,8 +66,19 @@ def jwt_exp(token: str) -> int:
         return 0
 
 
-class TransientAuthError(RuntimeError):
-    """Временный сбой (сеть/5xx) — перелогин НЕ нужен, поможет повтор."""
+def _to_int(value) -> int:
+    """int() для значений из secrets.json: пустое/битое -> 0 (не падаем)."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _brief(r: requests.Response) -> str:
+    """Короткая причина отказа Steam для лога (без тела с токенами)."""
+    eresult = r.headers.get("x-eresult", "?")
+    msg = r.headers.get("x-error_message", "")
+    return f"HTTP {r.status_code}, eresult={eresult}" + (f", {msg}" if msg else "")
 
 
 _EXPIRED_MSG = (
@@ -95,12 +107,14 @@ def generate_access_token(refresh_token: str, steamid: str) -> dict:
     except requests.RequestException as e:
         raise TransientAuthError(f"Сеть недоступна при обновлении токена: {e}") from e
 
+    # 429 и 5xx — временные проблемы на стороне Steam, перелогин не поможет
+    if r.status_code == 429 or r.status_code >= 500:
+        raise TransientAuthError(
+            f"Steam временно не обновил токен ({_brief(r)})."
+        )
     # Протухший/отозванный refresh_token Steam отдаёт как 400/401/403
     if r.status_code in (400, 401, 403):
-        raise SteamAuthError(_EXPIRED_MSG)
-    # 5xx и прочее — временные проблемы на стороне Steam
-    if r.status_code >= 500:
-        raise TransientAuthError(f"Steam вернул {r.status_code} при обновлении токена.")
+        raise SteamAuthError(f"{_EXPIRED_MSG} [{_brief(r)}]")
 
     try:
         resp = r.json().get("response", {})
@@ -109,7 +123,7 @@ def generate_access_token(refresh_token: str, steamid: str) -> dict:
     at = resp.get("access_token")
     if not at:
         # 200 с пустым телом — тоже признак недействительного refresh_token
-        raise SteamAuthError(_EXPIRED_MSG)
+        raise SteamAuthError(f"{_EXPIRED_MSG} [{_brief(r)}, пустой ответ]")
     return {"access_token": at, "refresh_token": resp.get("refresh_token")}
 
 
@@ -242,9 +256,7 @@ def perform_interactive_login(secrets_path: Path) -> dict:
     result = interactive_login(account, password)
 
     secrets_path = Path(secrets_path)
-    secrets: dict = {}
-    if secrets_path.exists():
-        secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
+    secrets: dict = read_json_tolerant(secrets_path) or {}
     secrets.update(
         {
             "steamid": result["steamid"],
@@ -253,9 +265,7 @@ def perform_interactive_login(secrets_path: Path) -> dict:
             "access_token_exp": jwt_exp(result.get("access_token", "")),
         }
     )
-    secrets_path.write_text(
-        json.dumps(secrets, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    write_json_atomic(secrets_path, secrets)
     print(f"Готово! Вход выполнен, SteamID: {result['steamid']}\n")
     return secrets
 
@@ -271,14 +281,12 @@ class TokenManager:
     def __init__(self, secrets_path: Path, config_steam: dict):
         self.path = Path(secrets_path)
         self.cfg = config_steam or {}
-        self.data: dict = {}
-        if self.path.exists():
-            self.data = json.loads(self.path.read_text(encoding="utf-8"))
+        # Битый/пустой secrets.json не должен ронять бота: считаем, что входа
+        # не было -> SteamAuthError -> логин (вручную) или алерт (Планировщик).
+        self.data: dict = read_json_tolerant(self.path) or {}
 
     def _save(self) -> None:
-        self.path.write_text(
-            json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        write_json_atomic(self.path, self.data)
 
     @property
     def steamid(self) -> str:
@@ -305,7 +313,7 @@ class TokenManager:
 
         # Кэш ещё валиден?
         cached = self.data.get("access_token")
-        exp = int(self.data.get("access_token_exp", 0))
+        exp = _to_int(self.data.get("access_token_exp"))
         if not force and cached and exp - time.time() > self.REFRESH_BUFFER:
             return cached
 
